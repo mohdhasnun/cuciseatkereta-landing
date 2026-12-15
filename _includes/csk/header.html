@@ -1,0 +1,6 @@
+<header class="site-header"><nav class="container nav-shell" aria-label="Navigasi utama">
+<a class="brand" href="/"><img src="/assets/csk-logo-96.webp" width="48" height="48" alt=""><span><strong>CUCI SEAT KERETA</strong><small>Pakar Hygiene Dalaman Kereta</small></span></a>
+<button class="menu-toggle" type="button" aria-controls="header-links" aria-expanded="false" hidden><span class="menu-icon" aria-hidden="true">☰</span><span class="menu-label">Menu</span></button>
+<div class="nav-links" id="header-links"><a href="/"{% if page.csk_page == 'home' %} aria-current="page"{% endif %}>Utama</a><a href="/#servis">Servis</a><a href="/cuci-karpet-kereta/"{% if page.csk_page == 'carpet' %} aria-current="page"{% endif %}>Cuci Karpet</a><a href="/#hasil">Hasil Cucian</a><a href="/#lokasi">Lokasi</a></div>
+<a class="button button-wa header-wa" href="{{ site.data.csk.whatsapp }}" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">↗</span> WhatsApp Kami</a>
+</nav></header>

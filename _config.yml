@@ -48,3 +48,8 @@ exclude:
   - verify-composition.py
   - verify-redesign.py
   - verify-refinement.py
+
+  - CSK-V2-DEVELOPMENT.md
+  - Gemfile
+  - Gemfile.lock
+  - vendor
