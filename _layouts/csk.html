@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="ms"><head>
 <script>document.documentElement.classList.add('js');</script>
-{% if page.csk_page == 'home' %}{% include csk/home-head.html %}{% else %}{% include csk/carpet-head.html %}{% endif %}
+{% if page.csk_page == 'home' %}{% include csk/home-head.html %}{% elsif page.csk_page == 'interior' %}{% include csk/interior-head.html %}{% else %}{% include csk/carpet-head.html %}{% endif %}
 <link rel="stylesheet" href="/assets/csk.css">
 <script src="/assets/csk-ui.js" defer></script>
 <script src="/assets/csk-tracking.js" defer></script>
