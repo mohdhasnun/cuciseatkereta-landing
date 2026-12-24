@@ -1,0 +1,344 @@
+# QA infrastructure only. Never merge this QA branch.
+name: CSK v2.3 layout release QA (no deployment)
+on:
+  push:
+    branches: [qa/csk-v2.3-layout]
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/qa/csk-v2.3-layout'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      QA_OUT: ${{ github.workspace }}/qa-evidence
+      CHROME_PATH: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d21a301b822fd7b3d66f3aeb8531cd82b22f2ddf
+          path: baseline-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 984e9be4a447fb4e64ae2901bc0966d0609d90b6
+          path: release-source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./baseline-source
+          destination: ./baseline-site
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./release-source
+          destination: ./release-site
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify release scope SEO content and publish output
+        shell: bash
+        run: |
+          mkdir -p qa-evidence/screenshots
+          python3 - <<'PY'
+          import pathlib,subprocess,json,gzip,re,xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin,urlparse,unquote
+          before=pathlib.Path('baseline-site');after=pathlib.Path('release-site');checks=[]
+          def check(name,ok):
+           checks.append({'name':name,'pass':bool(ok)});assert ok,name
+          def files(p):return {x.relative_to(p).as_posix():x.read_bytes() for x in p.rglob('*') if x.is_file()}
+          a,b=files(before),files(after)
+          check('Same complete public file inventory',a.keys()==b.keys())
+          check('Only approved HTML and CSS differ',sorted(k for k in a if a[k]!=b[k])==['assets/csk.css','index.html'])
+          check('Exact two-file release source scope',subprocess.check_output(['git','-C','release-source','diff','--name-only','d21a301b822fd7b3d66f3aeb8531cd82b22f2ddf','984e9be4a447fb4e64ae2901bc0966d0609d90b6'],text=True).splitlines()==['assets/csk.css','index.html'])
+          old=a['index.html'].decode();new=b['index.html'].decode()
+          note='<p class="section-note">Penilaian Google: 5.0 daripada 76 ulasan.</p>'
+          title='<h2>Apa kata mereka<br>selepas cucian.</h2></div>'
+          check('Review paragraph unique in baseline',old.count(note)==old.count(title)==1)
+          expected=old.replace(note,'').replace(title,title[:-6]+note+'</div>')
+          check('Homepage HTML differs only by approved review-note move',expected==new)
+          marker=b'/* v2.2 motion:'
+          check('Approved Motion v2.2 unchanged',a['assets/csk.css'].split(marker,1)[1]==b['assets/csk.css'].split(marker,1)[1])
+          bad=[p for p in b if pathlib.PurePosixPath(p).suffix in ['.md','.py','.yml','.cjs'] or re.search(r'(?:^|/)(?:qa-|verify-|preview-|backup|screenshot|prototype|en/)',p,re.I)]
+          check('No QA development backup or prototype output',not bad)
+          ns={'s':'http://www.sitemaps.org/schemas/sitemap/0.9'}
+          urls=[x.text for x in ET.fromstring(b['sitemap.xml']).findall('.//s:loc',ns)]
+          check('Exact approved sitemap',urls==['https://cuciseatkereta.com/','https://cuciseatkereta.com/cuci-karpet-kereta/','https://cuciseatkereta.com/cuci-interior-kereta/'])
+          class Page(HTMLParser):
+           def __init__(self,text):super().__init__();self.tags=[];self.feed(text)
+           def handle_starttag(self,tag,attrs):self.tags.append((tag,dict(attrs)))
+          pages={};links=0
+          for route in ['','cuci-karpet-kereta/','cuci-interior-kereta/']:
+           filename=route+'index.html';html=b[filename].decode();parsed=Page(html)
+           check(filename+': single H1',len(re.findall(r'<h1\b',html))==1)
+           check(filename+': single title',len(re.findall(r'<title\b',html))==1)
+           check(filename+': single meta description',sum(t=='meta' and d.get('name')=='description' for t,d in parsed.tags)==1)
+           canonical=[d.get('href') for t,d in parsed.tags if t=='link' and d.get('rel')=='canonical']
+           check(filename+': correct single canonical',canonical==['https://cuciseatkereta.com/'+route])
+           schemas=[json.loads(x) for x in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',html,re.S)]
+           check(filename+': JSON-LD parses',bool(schemas))
+           check(filename+': single tracking helper',sum(t=='script' and d.get('src')=='/assets/csk-tracking.js' for t,d in parsed.tags)==1)
+           ids=[d['id'] for t,d in parsed.tags if 'id' in d];check(filename+': no duplicate IDs',len(ids)==len(set(ids)))
+           for tag,attrs in parsed.tags:
+            if tag=='img':check(filename+': image attributes '+attrs.get('src',''),all(k in attrs for k in ['width','height','alt']))
+            if tag!='a' or 'href' not in attrs:continue
+            u=urlparse(urljoin('https://cuciseatkereta.com/'+route,attrs['href']))
+            if u.netloc!='cuciseatkereta.com':continue
+            target=after/unquote(u.path).lstrip('/')
+            if target.is_dir():target=target/'index.html'
+            elif not target.exists() and not target.suffix:target=target/'index.html'
+            check(filename+': internal URL '+attrs['href'],target.is_file());links+=1
+            if u.fragment:
+             target_page=Page(target.read_text());check(filename+': fragment '+attrs['href'],any(d.get('id')==unquote(u.fragment) for t,d in target_page.tags))
+           pages[route or '/']={'canonical':canonical[0],'title':re.search(r'<title>(.*?)</title>',html,re.S).group(1),'schema_blocks':len(schemas)}
+          for name in ['sitemap.xml','robots.txt','book/index.html','wasap/index.html','assets/csk-tracking.js','assets/csk-ui.js']:
+           check(name+': byte-identical',a[name]==b[name])
+          sizes={phase:{'css_raw':len(x['assets/csk.css']),'css_gzip_9':len(gzip.compress(x['assets/csk.css'],compresslevel=9)),'html_raw':len(x['index.html']),'html_gzip_9':len(gzip.compress(x['index.html'],compresslevel=9)),'all_JS_raw':sum(len(data) for name,data in x.items() if name.endswith('.js'))} for phase,x in [('baseline',a),('v23',b)]}
+          pathlib.Path('qa-evidence/static-regression.json').write_text(json.dumps({'passed':len(checks),'total':len(checks),'checks':checks,'public_files':len(b),'changed':['assets/csk.css','index.html'],'internal_links_checked':links,'pages':pages,'sizes':sizes},indent=2))
+          print('PASS:',len(checks),'static SEO scope and content checks; output files:',len(b))
+          PY
+      - name: Install isolated QA tools
+        shell: bash
+        run: |
+          mkdir qa-tools
+          cd qa-tools
+          npm install --no-audit --no-fund playwright-core@1.64.1 lighthouse@12.8.2 chrome-launcher@1.0.0
+          npx playwright-core install --with-deps chromium
+      - name: Prepare isolated browser and performance scripts
+        shell: bash
+        run: |
+          cat > qa-tools/browser.mjs <<'JS'
+          import { chromium } from './node_modules/playwright-core/index.mjs';
+          import fs from 'node:fs/promises';
+          import path from 'node:path';
+          const out=path.resolve(process.env.QA_OUT);const checks=[],blocked=[];
+          function check(name,ok){checks.push({name,pass:!!ok});if(!ok)throw Error(name);}
+          const browser=await chromium.launch({headless:true});
+          const routes=[['home',''],['carpet','cuci-karpet-kereta/'],['interior','cuci-interior-kereta/']];
+          async function context(options){const c=await browser.newContext(options);await c.route('**/*',r=>{const u=new URL(r.request().url());if(u.hostname==='127.0.0.1')return r.continue();blocked.push(u.hostname);return r.abort();});return c;}
+          async function keyboardFocus(p,element){await element.focus();await p.keyboard.press('Tab');await p.keyboard.press('Shift+Tab');return element.evaluate(e=>document.activeElement===e&&getComputedStyle(e).outlineStyle!=='none'&&parseFloat(getComputedStyle(e).outlineWidth)>=3);}
+          try{
+           for(const device of ['desktop','touch'])for(const reduced of ['no-preference','reduce']){
+            const c=await context({viewport:{width:device==='desktop'?1440:390,height:900},reducedMotion:reduced,isMobile:device==='touch',hasTouch:device==='touch'});const p=await c.newPage();
+            for(const [name,route] of routes){
+             await p.goto('http://127.0.0.1:8801/'+route,{waitUntil:'domcontentloaded'});const prefix=`${name}/${device}/${reduced}: `;
+             check(prefix+'H1 immediately visible and static',await p.locator('h1').evaluate(e=>getComputedStyle(e).opacity==='1'&&getComputedStyle(e).animationName==='none'&&getComputedStyle(e).transform==='none'&&e.getBoundingClientRect().height>0));
+             check(prefix+'no horizontal overflow',await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+             check(prefix+'no autoplay',await p.locator('video[autoplay]').count()===0);
+             const image=p.locator(name==='home'?'.hero-photo>img':'.service-hero-image img');check(prefix+'hero image static',await image.evaluate(e=>getComputedStyle(e).animationName==='none'&&getComputedStyle(e).transform==='none'&&getComputedStyle(e).opacity==='1'));
+             if(name==='home'){
+              const caption=p.locator('.hero-photo figcaption');check(prefix+'correct one-time/reduced animation',await caption.evaluate((e,reduced)=>reduced==='reduce'?getComputedStyle(e).animationName==='none':getComputedStyle(e).animationName==='csk-hero-settle'&&getComputedStyle(e).animationIterationCount==='1',reduced));
+              const card=p.locator('.service-card').first();await card.scrollIntoViewIfNeeded();await card.hover();await p.waitForTimeout(200);
+              check(prefix+'hover appropriate for input/motion preference',await card.evaluate((e,move)=>move?Math.abs(new DOMMatrix(getComputedStyle(e).transform).m42+2)<.1:getComputedStyle(e).transform==='none',device==='desktop'&&reduced==='no-preference'));
+              check(prefix+'card keyboard focus ring',await keyboardFocus(p,card.locator('a')));
+              if(reduced==='reduce')check(prefix+'card transition disabled',await card.evaluate(e=>getComputedStyle(e).transitionDuration==='0s'));
+             }
+             const wa=p.locator(name==='home'?'.hero .button-wa':'.service-intro-copy .button-wa').first();check(prefix+'WA keyboard focus ring',await keyboardFocus(p,wa));check(prefix+'native WA URL preserved',(await wa.getAttribute('href')).startsWith('https://wa.me/60176993876'));
+             if(reduced==='reduce')check(prefix+'button transition disabled',await wa.evaluate(e=>getComputedStyle(e).transitionDuration==='0s'));
+             if(device==='touch'){
+              const toggle=p.locator('.menu-toggle');await toggle.focus();await p.keyboard.press('Enter');check(prefix+'menu Enter opens',await toggle.getAttribute('aria-expanded')==='true');await p.keyboard.press('Tab');check(prefix+'Tab enters navigation',await p.evaluate(()=>document.activeElement.closest('#header-links')!==null));await p.keyboard.press('Escape');check(prefix+'Escape closes and restores focus',await toggle.getAttribute('aria-expanded')==='false'&&await toggle.evaluate(e=>document.activeElement===e));
+             }else check(prefix+'navigation focus ring',await keyboardFocus(p,p.locator('#header-links a').first()));
+             const faq=p.locator('.faq-item summary').first();await faq.focus();await p.keyboard.press('Enter');check(prefix+'native FAQ keyboard disclosure',await faq.evaluate(e=>e.parentElement.open));
+            }
+            await c.close();
+           }
+           for(const width of [390,1440]){
+            const c=await context({javaScriptEnabled:false,viewport:{width,height:900}});const p=await c.newPage();
+            for(const [name,route] of routes){await p.goto('http://127.0.0.1:8801/'+route,{waitUntil:'networkidle'});check(`${name}/${width}/noJS: H1 visible`,await p.locator('h1').isVisible());check(`${name}/${width}/noJS: nav visible`,await p.locator('#header-links a').first().isVisible());check(`${name}/${width}/noJS: essential text opaque`,await p.locator('h1').evaluate(e=>getComputedStyle(e).opacity==='1'));}
+            await c.close();
+           }
+          }finally{await browser.close();await fs.writeFile(out+'/BROWSER-REGRESSION.json',JSON.stringify({passed:checks.filter(c=>c.pass).length,total:checks.length,checks,externalDomainsBlocked:[...new Set(blocked)],realConversionsSent:0},null,2));}
+          console.log(JSON.stringify({passed:checks.filter(c=>c.pass).length,total:checks.length}));
+
+          JS
+          cat > qa-tools/layout.mjs <<'JS'
+          import {chromium} from './node_modules/playwright-core/index.mjs';
+          import fs from 'node:fs/promises';
+          const out=new URL('file://'+process.env.QA_OUT+'/'),checks=[],anchors=[],metrics=[],errors=[];
+          function check(name,pass,detail){checks.push({name,pass:!!pass,...(detail?{detail}: {})});}
+          const browser=await chromium.launch({headless:true});
+          async function context(width){const c=await browser.newContext({viewport:{width,height:900},isMobile:width<640,hasTouch:width<640});await c.route('**/*',r=>new URL(r.request().url()).hostname==='127.0.0.1'?r.continue():r.abort());return c;}
+          async function settle(p){await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));await p.waitForTimeout(100);}
+          async function position(p,id,label){await settle(p);const result=await p.evaluate(id=>{const e=document.getElementById(id),r=e.getBoundingClientRect(),padding=parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)||0,margin=parseFloat(getComputedStyle(e).scrollMarginTop)||0;const expected=Math.min(Math.max(0,r.top+scrollY-padding-margin),Math.max(0,document.documentElement.scrollHeight-innerHeight));return {id,hash:location.hash,top:r.top,scrollY,expected,error:Math.abs(scrollY-expected),visible:r.top>=-2&&r.top<innerHeight};},id);anchors.push({label,...result,pass:result.error<=3&&result.visible});}
+          async function clickHash(p,id){
+           const header=p.locator(`#header-links a[href="/#${id}"]`);
+           if(await header.count()){
+            if(!await header.first().isVisible()){await p.locator('.menu-toggle').click();}
+            await header.first().click();
+           }else await p.locator(`a[href="#${id}"],a[href="/#${id}"]`).first().click();
+           await settle(p);
+          }
+          try{
+           for(const phase of ['baseline','v23'])for(const width of [375,390,430,768,1024,1440]){
+            const base=`http://127.0.0.1:${phase==='baseline'?8800:8801}/`,c=await context(width),p=await c.newPage();
+            p.on('pageerror',e=>errors.push({phase,width,error:e.message}));
+            await p.goto(base,{waitUntil:'networkidle'});
+            for(const id of ['servis','harga','hasil','lokasi','faq']){
+             await p.goto(base+'#'+id,{waitUntil:'networkidle'});await position(p,id,`${phase}/${width}/${id}/direct`);
+             await clickHash(p,id);await position(p,id,`${phase}/${width}/${id}/repeat`);
+             if(width<1100&&['servis','hasil','lokasi'].includes(id))check(`${phase}/${width}/${id}: mobile navigation closes`,await p.locator('.menu-toggle').getAttribute('aria-expanded')==='false');
+            }
+            await p.goto(base,{waitUntil:'networkidle'});await clickHash(p,'servis');await clickHash(p,'harga');
+            await p.goBack();await position(p,'servis',`${phase}/${width}/history/back`);
+            await p.goForward();await position(p,'harga',`${phase}/${width}/history/forward`);
+            await p.goto(base+'#servis-bumbung',{waitUntil:'networkidle'});await position(p,'servis-bumbung',`${phase}/${width}/extra-price/direct`);
+            check(`${phase}/${width}: anchor opens additional pricing`,await p.locator('.other-prices').getAttribute('open')!==null);
+            if(phase==='v23')for(const route of ['','cuci-karpet-kereta/','cuci-interior-kereta/']){
+             await p.goto(base+route,{waitUntil:'networkidle'});
+             await p.evaluate(async()=>{for(let y=0;y<document.documentElement.scrollHeight;y+=700){scrollTo(0,y);await new Promise(r=>setTimeout(r,20));}scrollTo(0,0);});await settle(p);
+             const label=`${width}/${route||'home'}`;
+             const data=await p.evaluate(()=>({overflow:document.documentElement.scrollWidth>innerWidth,images:[...document.images].filter(x=>!x.complete||x.naturalWidth===0).map(x=>x.src),interactive:[...document.querySelectorAll('.button,.text-link,.menu-toggle')].filter(x=>x.getBoundingClientRect().width>0).filter(x=>x.getBoundingClientRect().height<43.5).map(x=>x.outerHTML),footer:document.querySelector('footer').getBoundingClientRect().width,font:getComputedStyle(document.body).fontSize}));
+             check(label+': no horizontal overflow',!data.overflow);check(label+': all images loaded',!data.images.length,data.images);check(label+': CTA touch height >=44px',!data.interactive.length,data.interactive);check(label+': footer within viewport',data.footer<=width);check(label+': body text at least 16px',parseFloat(data.font)>=16);
+             const faq=p.locator('.faq-item summary').first();await faq.focus();await p.keyboard.press('Enter');check(label+': FAQ keyboard disclosure',await faq.evaluate(e=>e.parentElement.open));
+             if(!route){
+              const layout=await p.evaluate(()=>{
+               const rect=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height}};
+               return {headings:['servis','kenapa-kami','hasil','harga'].map(id=>{const root=document.querySelector('#'+id+' .section-heading');return{id,title:rect(root.querySelector('h2')),description:rect(root.querySelector(':scope>p'))};}),prices:[...document.querySelectorAll('.price-row')].map(e=>({name:rect(e.querySelector('h3')),description:rect(e.querySelector('.price-description')),amount:rect(e.querySelector('.price-amount')),cta:rect(e.querySelector('.wa-link'))})),process:[...document.querySelectorAll('.process-grid>li')].map(rect),cards:[...document.querySelectorAll('.service-card')].map(rect),reviews:{title:rect(document.querySelector('#ulasan h2')),note:rect(document.querySelector('#ulasan .section-note'))}};
+              });metrics.push({width,...layout});
+              for(const h of layout.headings){check(`${width}/${h.id}: description below heading`,h.description.y>=h.title.y+h.title.h+12);check(`${width}/${h.id}: title and description left aligned`,Math.abs(h.title.x-h.description.x)<1);check(`${width}/${h.id}: connected heading gap <=20px`,h.description.y-h.title.y-h.title.h<=20);}
+              if(width>=1024)for(const field of ['name','description','amount','cta'])check(`${width}: pricing ${field} column aligned`,layout.prices.every(r=>Math.abs(r[field].x-layout.prices[0][field].x)<1));
+              if(width>=768)check(`${width}: three balanced process columns`,layout.process.every(x=>Math.abs(x.y-layout.process[0].y)<1)&&Math.max(...layout.process.map(x=>x.w))-Math.min(...layout.process.map(x=>x.w))<1);
+              check(`${width}: review note grouped with title`,Math.abs(layout.reviews.title.x-layout.reviews.note.x)<1&&layout.reviews.note.y-layout.reviews.title.y-layout.reviews.title.h<=20);
+              if([375,430,768,1024].includes(width))await p.screenshot({path:new URL(`screenshots/after-homepage-${width}.png`,out).pathname.slice(1),fullPage:true});
+             }
+            }
+            await c.close();
+           }
+          }finally{
+           await browser.close();
+           await fs.writeFile(new URL('RESPONSIVE-QA.json',out),JSON.stringify({passed:checks.filter(x=>x.pass).length,total:checks.length,checks,errors,metrics},null,2));
+           await fs.writeFile(new URL('ANCHOR-QA.json',out),JSON.stringify({passed:anchors.filter(x=>x.pass).length,total:anchors.length,results:anchors},null,2));
+          }
+          console.log(JSON.stringify({responsive:[checks.filter(x=>x.pass).length,checks.length],anchors:[anchors.filter(x=>x.pass).length,anchors.length],errors,failures:[...checks,...anchors].filter(x=>!x.pass)},null,2));
+          if(checks.some(x=>!x.pass)||anchors.some(x=>!x.pass)||errors.length)process.exitCode=1;
+
+          JS
+          cat > qa-tools/performance.mjs <<'JS'
+          import lighthouse from './node_modules/lighthouse/core/index.js';
+          import desktopConfig from './node_modules/lighthouse/core/config/desktop-config.js';
+          import * as launcher from './node_modules/chrome-launcher/dist/index.js';
+          import fs from 'node:fs/promises';
+          const out=new URL('file://'+process.env.QA_OUT+'/performance/');await fs.mkdir(out,{recursive:true});
+          for(const [page,path] of [['home',''],['carpet','cuci-karpet-kereta/'],['interior','cuci-interior-kereta/']])for(const mode of ['mobile','desktop'])for(let run=1;run<=3;run++)for(const phase of (run%2?['baseline','motion']:['motion','baseline'])){
+           const chrome=await launcher.launch({chromePath:process.env.CHROME_PATH,chromeFlags:['--headless=new','--disable-gpu','--no-first-run']});
+           try{
+            const result=await lighthouse(`http://127.0.0.1:${phase==='baseline'?8800:8801}/${path}`,{port:chrome.port,logLevel:'error',output:'json',onlyCategories:['performance','accessibility','best-practices','seo'],blockedUrlPatterns:['*googletagmanager.com/*','*google-analytics.com/*','*googleadservices.com/*','*doubleclick.net/*','*wa.me/*']},mode==='desktop'?desktopConfig:undefined);
+            const r=result.lhr;if(r.runtimeError)throw Error(JSON.stringify(r.runtimeError));if(r.configSettings.formFactor!==mode)throw Error('device preset');
+            await fs.writeFile(new URL(`${phase}-${page}-${mode}-${run}.json`,out),JSON.stringify(r));
+            console.log(JSON.stringify({phase,page,mode,run,P:r.categories.performance.score*100,A:r.categories.accessibility.score*100,SEO:r.categories.seo.score*100,LCP:r.audits['largest-contentful-paint'].numericValue,CLS:r.audits['cumulative-layout-shift'].numericValue,TBT:r.audits['total-blocking-time'].numericValue}));
+           }finally{await chrome.kill();}
+          }
+
+          JS
+          cat > qa-tools/server.mjs <<'JS'
+          import http from 'node:http';
+          import fs from 'node:fs/promises';
+          import path from 'node:path';
+          import zlib from 'node:zlib';
+          const roots=[process.argv[2],process.argv[3]];
+          for(let i=0;i<roots.length;i++) http.createServer(async(req,res)=>{
+           try {
+            const root=path.resolve(roots[i]);let p=path.resolve(root,'.'+decodeURIComponent(new URL(req.url,'http://local').pathname));
+            if(!p.startsWith(root+path.sep)&&p!==root)throw Error('path');
+            const stat=await fs.stat(p);if(stat.isDirectory()) {if(!req.url.split('?')[0].endsWith('/')){res.writeHead(301,{Location:req.url.split('?')[0]+'/'});return res.end();}p=path.join(p,'index.html');}
+            const data=await fs.readFile(p);const ext=path.extname(p);const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'application/javascript','.webp':'image/webp','.jpg':'image/jpeg','.png':'image/png','.mp4':'video/mp4','.xml':'application/xml','.txt':'text/plain','.svg':'image/svg+xml'};
+            res.setHeader('Content-Type',types[ext]||'application/octet-stream');res.setHeader('Cache-Control','no-cache');
+            if(new URL(req.url,'http://local').searchParams.has('qa-nojs'))res.setHeader('Content-Security-Policy',"script-src 'none'");
+            if(/\.(html|css|js|xml|svg|txt)$/.test(p)&&/gzip/.test(req.headers['accept-encoding']||'')){res.setHeader('Content-Encoding','gzip');res.end(zlib.gzipSync(data));}else res.end(data);
+           }catch{res.writeHead(404,{'Content-Type':'text/plain'});res.end('Not found');}
+          }).listen(8800+i,'127.0.0.1',()=>console.log('Serving',roots[i],8800+i));
+
+          JS
+      - name: Isolated WhatsApp tracking without real conversions
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import vm from 'node:vm';
+          import assert from 'node:assert/strict';
+          const code=fs.readFileSync('release-site/assets/csk-tracking.js','utf8');
+          const results=[];
+          function fixture(mode='working'){
+           const listeners={},events=[],timers=[];let prevented=0;
+           const window={location:{href:'http://localhost/'}};
+           if(mode!=='absent')window.gtag=(...args)=>{if(mode==='throw')throw Error('blocked tracker');events.push(args);};
+           const document={addEventListener:(name,fn)=>listeners[name]=fn,getElementById:()=>null};
+           const context={window,document,URL,setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout:()=>{}};
+           vm.runInNewContext(code,context);
+           function click(href,extra={}){const anchor={href};listeners.click({target:{closest:()=>anchor},preventDefault:()=>prevented++,...extra});}
+           return {window,events,timers,click,get prevented(){return prevented;}};
+          }
+          for(const mode of ['working','absent','throw']){
+           const f=fixture(mode);f.click('https://wa.me/60176993876?text=Hi',{ctrlKey:true});
+           assert.equal(f.prevented,0);assert.equal(f.window.location.href,'http://localhost/');
+           if(mode==='working'){assert.equal(f.events.length,1);assert.equal(f.events[0][0],'event');assert.equal(f.events[0][1],'conversion');assert.equal(f.events[0][2].send_to,'AW-723532476/Mm2cCPKwpIkdELz1gNkC');}
+           results.push({test:`native WhatsApp link with ${mode} tracker`,pass:true});
+          }
+          {
+           const f=fixture();f.click('https://example.com/');assert.equal(f.events.length,0);
+           f.click('https://wa.me/60176993876?text=A');f.click('https://wa.me/60176993876?text=B');assert.equal(f.events.length,2);
+           results.push({test:'non-WhatsApp ignored; one event per separate link click',pass:true});
+          }
+          for(const mode of ['working','absent','throw']){
+           const f=fixture(mode),dest='https://wa.me/60176993876?text=sample';f.window.gtag_report_conversion(dest);
+           if(mode==='working'){
+            assert.equal(f.events.length,1);f.events[0][2].event_callback();assert.equal(f.window.location.href,dest);
+            f.timers.find(t=>t.ms===900).fn();assert.equal(f.window.location.href,dest);
+           }else assert.equal(f.window.location.href,dest);
+           results.push({test:`helper callback/fallback navigation with ${mode} tracker`,pass:true});
+          }
+          fs.writeFileSync(process.env.QA_OUT+'/TRACKING-QA.json',JSON.stringify({scope:'Node VM isolated fixture; no browser, real gtag or network',results},null,2));
+          console.log(`${results.length} isolated tracking scenarios passed; no real conversions sent.`);
+
+          JS
+      - name: Serve baseline and release using equivalent gzip configuration
+        shell: bash
+        run: |
+          node qa-tools/server.mjs baseline-site release-site > qa-evidence/server.log 2>&1 &
+          for port in 8800 8801; do curl --retry 10 --retry-connrefused --retry-delay 1 --fail http://127.0.0.1:$port/ > /dev/null; done
+      - name: Reduced motion keyboard touch and no JavaScript
+        shell: bash
+        run: |
+          node qa-tools/browser.mjs
+      - name: Responsive layouts and baseline versus release anchor journeys
+        shell: bash
+        run: |
+          node qa-tools/layout.mjs
+      - name: Three matched Lighthouse runs per page device and revision
+        shell: bash
+        run: |
+          node qa-tools/performance.mjs | tee qa-evidence/lighthouse-runs.jsonl
+      - name: Verify performance accessibility SEO and tracking isolation gates
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib,json,statistics
+          from urllib.parse import urlparse
+          rows=[]
+          for p in pathlib.Path('qa-evidence/performance').glob('*.json'):
+           r=json.loads(p.read_text());a=r['audits']
+           assert not r.get('runtimeError')
+           assert len(r['configSettings']['blockedUrlPatterns'])==5
+           for request in a['network-requests']['details']['items']:
+            host=urlparse(request['url']).hostname or ''
+            if any(host==d or host.endswith('.'+d) for d in ['googletagmanager.com','google-analytics.com','googleadservices.com','doubleclick.net','wa.me']):
+             assert request.get('statusCode') in [None,-1,0] and request.get('transferSize',0)==0,request
+           rows.append({'name':p.stem,'performance':r['categories']['performance']['score']*100,'accessibility':r['categories']['accessibility']['score']*100,'seo':r['categories']['seo']['score']*100,'LCP':a['largest-contentful-paint']['numericValue'],'CLS':a['cumulative-layout-shift']['numericValue'],'TBT':a['total-blocking-time']['numericValue']})
+          assert len(rows)==36,len(rows)
+          pathlib.Path('qa-evidence/lighthouse-summary.json').write_text(json.dumps(rows,indent=2))
+          for page in ['home','carpet','interior']:
+           for device in ['mobile','desktop']:
+            release=[r for r in rows if r['name'].startswith('motion-'+page+'-'+device+'-')]
+            baseline=[r for r in rows if r['name'].startswith('baseline-'+page+'-'+device+'-')]
+            assert len(release)==len(baseline)==3
+            assert all(r['performance']>=90 and r['accessibility']>=95 and r['seo']>=95 and r['LCP']<=2500 and r['CLS']<=.1 for r in release),release
+            assert statistics.median(r['TBT'] for r in release)-statistics.median(r['TBT'] for r in baseline)<=50,'Investigate median TBT increase >50ms'
+          print('PASS: all 36 audits valid, tracking blocked, all release numeric gates met')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csk-v23-release-qa-evidence
+          path: qa-evidence/
+          retention-days: 14
