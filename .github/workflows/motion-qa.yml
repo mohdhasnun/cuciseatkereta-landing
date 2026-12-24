@@ -1,0 +1,230 @@
+# QA infrastructure only. Never merge this QA branch.
+name: CSK Motion v2.2 isolated QA (no deployment)
+on:
+  push:
+    branches: [qa/csk-v2.2-motion]
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/qa/csk-v2.2-motion'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      QA_OUT: ${{ github.workspace }}/qa-evidence
+      CHROME_PATH: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fa2ffcdc7f0f8381d2454af134b33f27fc3f4e61
+          path: baseline-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 4b8e6232cdf50985c2e333495dcc0a87d2665a84
+          path: release-source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./baseline-source
+          destination: ./baseline-site
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./release-source
+          destination: ./release-site
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify exact release and published scope
+        shell: bash
+        run: |
+          mkdir -p qa-evidence
+          python3 - <<'PY'
+          import pathlib,subprocess,json,gzip
+          a=pathlib.Path('baseline-site');b=pathlib.Path('release-site')
+          files=lambda p:{str(x.relative_to(p)):x.read_bytes() for x in p.rglob('*') if x.is_file()}
+          x,y=files(a),files(b)
+          assert x.keys()==y.keys(), 'Published file inventory changed'
+          changed=[p for p in x if x[p]!=y[p]]
+          assert changed==['assets/csk.css'], changed
+          assert y['assets/csk.css'].startswith(x['assets/csk.css']), 'Existing CSS changed'
+          assert subprocess.check_output(['git','-C','release-source','diff','--name-only','fa2ffcdc7f0f8381d2454af134b33f27fc3f4e61','4b8e6232cdf50985c2e333495dcc0a87d2665a84'],text=True).splitlines()==['assets/csk.css']
+          result={'public_files':len(x),'changed':changed,'baseline_css_gzip':len(gzip.compress(x['assets/csk.css'],compresslevel=9)),'release_css_gzip':len(gzip.compress(y['assets/csk.css'],compresslevel=9)),'html_metadata_schema_tracking_sitemap_redirects':'byte-identical to baseline'}
+          pathlib.Path('qa-evidence/static-regression.json').write_text(json.dumps(result,indent=2))
+          PY
+      - name: Install isolated QA tools
+        shell: bash
+        run: |
+          mkdir qa-tools
+          cd qa-tools
+          npm install --no-audit --no-fund playwright-core@1.64.1 lighthouse@12.8.2 chrome-launcher@1.0.0
+          npx playwright-core install --with-deps chromium
+      - name: Prepare browser and performance checks
+        shell: bash
+        run: |
+          cat > qa-tools/browser.mjs <<'JS'
+          import { chromium } from './node_modules/playwright-core/index.mjs';
+          import fs from 'node:fs/promises';
+          import path from 'node:path';
+          const out=path.resolve(process.env.QA_OUT);const checks=[],blocked=[];
+          function check(name,ok){checks.push({name,pass:!!ok});if(!ok)throw Error(name);}
+          const browser=await chromium.launch({headless:true});
+          const routes=[['home',''],['carpet','cuci-karpet-kereta/'],['interior','cuci-interior-kereta/']];
+          async function context(options){const c=await browser.newContext(options);await c.route('**/*',r=>{const u=new URL(r.request().url());if(u.hostname==='127.0.0.1')return r.continue();blocked.push(u.hostname);return r.abort();});return c;}
+          async function keyboardFocus(p,element){await element.focus();await p.keyboard.press('Tab');await p.keyboard.press('Shift+Tab');return element.evaluate(e=>document.activeElement===e&&getComputedStyle(e).outlineStyle!=='none'&&parseFloat(getComputedStyle(e).outlineWidth)>=3);}
+          try{
+           for(const device of ['desktop','touch'])for(const reduced of ['no-preference','reduce']){
+            const c=await context({viewport:{width:device==='desktop'?1440:390,height:900},reducedMotion:reduced,isMobile:device==='touch',hasTouch:device==='touch'});const p=await c.newPage();
+            for(const [name,route] of routes){
+             await p.goto('http://127.0.0.1:8801/'+route,{waitUntil:'domcontentloaded'});const prefix=`${name}/${device}/${reduced}: `;
+             check(prefix+'H1 immediately visible and static',await p.locator('h1').evaluate(e=>getComputedStyle(e).opacity==='1'&&getComputedStyle(e).animationName==='none'&&getComputedStyle(e).transform==='none'&&e.getBoundingClientRect().height>0));
+             check(prefix+'no horizontal overflow',await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+             check(prefix+'no autoplay',await p.locator('video[autoplay]').count()===0);
+             const image=p.locator(name==='home'?'.hero-photo>img':'.service-hero-image img');check(prefix+'hero image static',await image.evaluate(e=>getComputedStyle(e).animationName==='none'&&getComputedStyle(e).transform==='none'&&getComputedStyle(e).opacity==='1'));
+             if(name==='home'){
+              const caption=p.locator('.hero-photo figcaption');check(prefix+'correct one-time/reduced animation',await caption.evaluate((e,reduced)=>reduced==='reduce'?getComputedStyle(e).animationName==='none':getComputedStyle(e).animationName==='csk-hero-settle'&&getComputedStyle(e).animationIterationCount==='1',reduced));
+              const card=p.locator('.service-card').first();await card.scrollIntoViewIfNeeded();await card.hover();await p.waitForTimeout(200);
+              check(prefix+'hover appropriate for input/motion preference',await card.evaluate((e,move)=>move?Math.abs(new DOMMatrix(getComputedStyle(e).transform).m42+2)<.1:getComputedStyle(e).transform==='none',device==='desktop'&&reduced==='no-preference'));
+              check(prefix+'card keyboard focus ring',await keyboardFocus(p,card.locator('a')));
+              if(reduced==='reduce')check(prefix+'card transition disabled',await card.evaluate(e=>getComputedStyle(e).transitionDuration==='0s'));
+             }
+             const wa=p.locator(name==='home'?'.hero .button-wa':'.service-intro-copy .button-wa').first();check(prefix+'WA keyboard focus ring',await keyboardFocus(p,wa));check(prefix+'native WA URL preserved',(await wa.getAttribute('href')).startsWith('https://wa.me/60176993876'));
+             if(reduced==='reduce')check(prefix+'button transition disabled',await wa.evaluate(e=>getComputedStyle(e).transitionDuration==='0s'));
+             if(device==='touch'){
+              const toggle=p.locator('.menu-toggle');await toggle.focus();await p.keyboard.press('Enter');check(prefix+'menu Enter opens',await toggle.getAttribute('aria-expanded')==='true');await p.keyboard.press('Tab');check(prefix+'Tab enters navigation',await p.evaluate(()=>document.activeElement.closest('#header-links')!==null));await p.keyboard.press('Escape');check(prefix+'Escape closes and restores focus',await toggle.getAttribute('aria-expanded')==='false'&&await toggle.evaluate(e=>document.activeElement===e));
+             }else check(prefix+'navigation focus ring',await keyboardFocus(p,p.locator('#header-links a').first()));
+             const faq=p.locator('.faq-item summary').first();await faq.focus();await p.keyboard.press('Enter');check(prefix+'native FAQ keyboard disclosure',await faq.evaluate(e=>e.parentElement.open));
+            }
+            await c.close();
+           }
+           for(const width of [390,1440]){
+            const c=await context({javaScriptEnabled:false,viewport:{width,height:900}});const p=await c.newPage();
+            for(const [name,route] of routes){await p.goto('http://127.0.0.1:8801/'+route,{waitUntil:'networkidle'});check(`${name}/${width}/noJS: H1 visible`,await p.locator('h1').isVisible());check(`${name}/${width}/noJS: nav visible`,await p.locator('#header-links a').first().isVisible());check(`${name}/${width}/noJS: essential text opaque`,await p.locator('h1').evaluate(e=>getComputedStyle(e).opacity==='1'));}
+            await c.close();
+           }
+          }finally{await browser.close();await fs.writeFile(out+'/BROWSER-REGRESSION.json',JSON.stringify({passed:checks.filter(c=>c.pass).length,total:checks.length,checks,externalDomainsBlocked:[...new Set(blocked)],realConversionsSent:0},null,2));}
+          console.log(JSON.stringify({passed:checks.filter(c=>c.pass).length,total:checks.length}));
+          
+          JS
+          cat > qa-tools/performance.mjs <<'JS'
+          import lighthouse from './node_modules/lighthouse/core/index.js';
+          import desktopConfig from './node_modules/lighthouse/core/config/desktop-config.js';
+          import * as launcher from './node_modules/chrome-launcher/dist/index.js';
+          import fs from 'node:fs/promises';
+          const out=new URL('file://'+process.env.QA_OUT+'/performance/');await fs.mkdir(out,{recursive:true});
+          for(const [page,path] of [['home',''],['carpet','cuci-karpet-kereta/'],['interior','cuci-interior-kereta/']])for(const mode of ['mobile','desktop'])for(let run=1;run<=3;run++)for(const phase of (run%2?['baseline','motion']:['motion','baseline'])){
+           const chrome=await launcher.launch({chromePath:process.env.CHROME_PATH,chromeFlags:['--headless=new','--disable-gpu','--no-first-run']});
+           try{
+            const result=await lighthouse(`http://127.0.0.1:${phase==='baseline'?8800:8801}/${path}`,{port:chrome.port,logLevel:'error',output:'json',onlyCategories:['performance','accessibility','best-practices','seo'],blockedUrlPatterns:['*googletagmanager.com/*','*google-analytics.com/*','*googleadservices.com/*','*doubleclick.net/*','*wa.me/*']},mode==='desktop'?desktopConfig:undefined);
+            const r=result.lhr;if(r.runtimeError)throw Error(JSON.stringify(r.runtimeError));if(r.configSettings.formFactor!==mode)throw Error('device preset');
+            await fs.writeFile(new URL(`${phase}-${page}-${mode}-${run}.json`,out),JSON.stringify(r));
+            console.log(JSON.stringify({phase,page,mode,run,P:r.categories.performance.score*100,A:r.categories.accessibility.score*100,SEO:r.categories.seo.score*100,LCP:r.audits['largest-contentful-paint'].numericValue,CLS:r.audits['cumulative-layout-shift'].numericValue,TBT:r.audits['total-blocking-time'].numericValue}));
+           }finally{await chrome.kill();}
+          }
+          
+          JS
+          cat > qa-tools/server.mjs <<'JS'
+          import http from 'node:http';
+          import fs from 'node:fs/promises';
+          import path from 'node:path';
+          import zlib from 'node:zlib';
+          const roots=[process.argv[2],process.argv[3]];
+          for(let i=0;i<roots.length;i++) http.createServer(async(req,res)=>{
+           try {
+            const root=path.resolve(roots[i]);let p=path.resolve(root,'.'+decodeURIComponent(new URL(req.url,'http://local').pathname));
+            if(!p.startsWith(root+path.sep)&&p!==root)throw Error('path');
+            const stat=await fs.stat(p);if(stat.isDirectory()) {if(!req.url.split('?')[0].endsWith('/')){res.writeHead(301,{Location:req.url.split('?')[0]+'/'});return res.end();}p=path.join(p,'index.html');}
+            const data=await fs.readFile(p);const ext=path.extname(p);const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'application/javascript','.webp':'image/webp','.jpg':'image/jpeg','.png':'image/png','.mp4':'video/mp4','.xml':'application/xml','.txt':'text/plain','.svg':'image/svg+xml'};
+            res.setHeader('Content-Type',types[ext]||'application/octet-stream');res.setHeader('Cache-Control','no-cache');
+            if(new URL(req.url,'http://local').searchParams.has('qa-nojs'))res.setHeader('Content-Security-Policy',"script-src 'none'");
+            if(/\.(html|css|js|xml|svg|txt)$/.test(p)&&/gzip/.test(req.headers['accept-encoding']||'')){res.setHeader('Content-Encoding','gzip');res.end(zlib.gzipSync(data));}else res.end(data);
+           }catch{res.writeHead(404,{'Content-Type':'text/plain'});res.end('Not found');}
+          }).listen(8800+i,'127.0.0.1',()=>console.log('Serving',roots[i],8800+i));
+          
+          JS
+      - name: Isolated WhatsApp conversion regression without network
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import vm from 'node:vm';
+          import assert from 'node:assert/strict';
+          const code=fs.readFileSync('release-site/assets/csk-tracking.js','utf8');
+          const results=[];
+          function fixture(mode='working'){
+           const listeners={},events=[],timers=[];let prevented=0;
+           const window={location:{href:'http://localhost/'}};
+           if(mode!=='absent')window.gtag=(...args)=>{if(mode==='throw')throw Error('blocked tracker');events.push(args);};
+           const document={addEventListener:(name,fn)=>listeners[name]=fn,getElementById:()=>null};
+           const context={window,document,URL,setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout:()=>{}};
+           vm.runInNewContext(code,context);
+           function click(href,extra={}){const anchor={href};listeners.click({target:{closest:()=>anchor},preventDefault:()=>prevented++,...extra});}
+           return {window,events,timers,click,get prevented(){return prevented;}};
+          }
+          for(const mode of ['working','absent','throw']){
+           const f=fixture(mode);f.click('https://wa.me/60176993876?text=Hi',{ctrlKey:true});
+           assert.equal(f.prevented,0);assert.equal(f.window.location.href,'http://localhost/');
+           if(mode==='working'){assert.equal(f.events.length,1);assert.equal(f.events[0][0],'event');assert.equal(f.events[0][1],'conversion');assert.equal(f.events[0][2].send_to,'AW-723532476/Mm2cCPKwpIkdELz1gNkC');}
+           results.push({test:`native WhatsApp link with ${mode} tracker`,pass:true});
+          }
+          {
+           const f=fixture();f.click('https://example.com/');assert.equal(f.events.length,0);
+           f.click('https://wa.me/60176993876?text=A');f.click('https://wa.me/60176993876?text=B');assert.equal(f.events.length,2);
+           results.push({test:'non-WhatsApp ignored; one event per separate link click',pass:true});
+          }
+          for(const mode of ['working','absent','throw']){
+           const f=fixture(mode),dest='https://wa.me/60176993876?text=sample';f.window.gtag_report_conversion(dest);
+           if(mode==='working'){
+            assert.equal(f.events.length,1);f.events[0][2].event_callback();assert.equal(f.window.location.href,dest);
+            f.timers.find(t=>t.ms===900).fn();assert.equal(f.window.location.href,dest);
+           }else assert.equal(f.window.location.href,dest);
+           results.push({test:`helper callback/fallback navigation with ${mode} tracker`,pass:true});
+          }
+          fs.writeFileSync(process.env.QA_OUT+'/TRACKING-QA.json',JSON.stringify({scope:'Node VM isolated fixture; no browser, real gtag or network',results},null,2));
+          console.log(`${results.length} isolated tracking scenarios passed; no real conversions sent.`);
+          
+          JS
+      - name: Serve isolated build outputs
+        shell: bash
+        run: |
+          node qa-tools/server.mjs baseline-site release-site > qa-evidence/server.log 2>&1 &
+          for port in 8800 8801; do curl --retry 10 --retry-connrefused --retry-delay 1 --fail http://127.0.0.1:$port/ > /dev/null; done
+      - name: Reduced motion keyboard touch and no JavaScript regression
+        shell: bash
+        run: |
+          node qa-tools/browser.mjs
+      - name: Three matched Lighthouse runs per page and device per revision
+        shell: bash
+        run: |
+          node qa-tools/performance.mjs | tee qa-evidence/lighthouse-runs.jsonl
+      - name: Check performance gates
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib,json,statistics
+          rows=[]
+          for p in pathlib.Path('qa-evidence/performance').glob('*.json'):
+           r=json.loads(p.read_text());a=r['audits']; rows.append({'name':p.stem,'performance':r['categories']['performance']['score']*100,'LCP':a['largest-contentful-paint']['numericValue'],'CLS':a['cumulative-layout-shift']['numericValue'],'TBT':a['total-blocking-time']['numericValue']})
+           assert len(r['configSettings']['blockedUrlPatterns'])==5
+           for request in a['network-requests']['details']['items']:
+            from urllib.parse import urlparse
+            host=urlparse(request['url']).hostname or ''
+            if any(host==d or host.endswith('.'+d) for d in ['googletagmanager.com','google-analytics.com','googleadservices.com','doubleclick.net','wa.me']):
+             assert request.get('statusCode') in [None,-1,0] and request.get('transferSize',0)==0,request
+          assert len(rows)==36,len(rows)
+          pathlib.Path('qa-evidence/lighthouse-summary.json').write_text(json.dumps(rows,indent=2))
+          for page in ['home','carpet','interior']:
+           for device in ['mobile','desktop']:
+            release=[r for r in rows if r['name'].startswith('motion-'+page+'-'+device+'-')]
+            assert len(release)==3
+            assert all(r['performance']>=90 and r['LCP']<=2500 and r['CLS']<=.1 for r in release), release
+            base=[r for r in rows if r['name'].startswith('baseline-'+page+'-'+device+'-')]
+            assert statistics.median(r['TBT'] for r in release)-statistics.median(r['TBT'] for r in base)<=50, 'Investigate TBT increase above 50ms'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csk-motion-qa-evidence
+          path: qa-evidence/
+          retention-days: 14
