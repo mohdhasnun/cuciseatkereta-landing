@@ -31,3 +31,33 @@
 .csk .button.button-wa{font-size:19px;font-weight:750;min-height:54px}.header-wa.button-wa{font-size:19px}.service-intro-copy>p:last-child a{display:inline-flex;align-items:center;min-height:44px;margin-top:10px}
 @media(max-width:1099px){.js .nav-links{display:none}.js .nav-links.is-open{display:flex}.js .menu-toggle{display:flex!important}}
 @media print{.menu-toggle,.header-wa,.button-wa,video{display:none!important}.hero,.faq-section,.site-footer{background:white;color:black}.hero-copy p,.faq-answer{color:black!important}.section{padding-block:24px}.nav-links{display:flex!important}}
+
+/* v2.2 motion: decorative hero only; essential copy, CTA and LCP image stay still. */
+.home .hero-photo::after{content:"";position:absolute;top:22px;left:22px;width:48px;height:2px;background:var(--gold);pointer-events:none;transform-origin:left}
+.service-card:focus-within{border-color:#a87816}
+.menu-toggle:focus-visible,.nav-links a:focus-visible{border-color:#a87816}
+.button:hover{filter:none}
+.button-wa:hover{background-color:#007b3d;border-color:#007b3d}
+.button-gold:hover{background-color:#efb033}
+.button-outline-light:hover{background-color:#ffffff0d}
+.menu-toggle:hover{border-color:#a87816}
+@media(prefers-reduced-motion:no-preference){
+  .home .hero-photo figcaption{animation:csk-hero-settle 380ms cubic-bezier(.2,.7,.3,1) 1}
+  .home .hero-photo::after{animation:csk-hero-accent 420ms cubic-bezier(.2,.7,.3,1) 1}
+  .service-card{transition:transform 180ms ease-out,border-color 180ms ease-out}
+  .button{transition:transform 140ms ease-out,background-color 140ms ease-out,border-color 140ms ease-out}
+  .nav-links a{transition:border-color 140ms ease-out,color 140ms ease-out}
+  .menu-toggle{transition:background-color 140ms ease-out,border-color 140ms ease-out}
+}
+@media(hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference){
+  .service-card:hover{transform:translateY(-2px);border-color:#a87816}
+  .button:hover{transform:translateY(-1px)}
+  .button:active{transform:translateY(0) scale(.99)}
+}
+@keyframes csk-hero-settle{from{transform:translateY(6px);opacity:.92}to{transform:translateY(0);opacity:1}}
+@keyframes csk-hero-accent{from{transform:scaleX(.45);opacity:.6}to{transform:scaleX(1);opacity:1}}
+@media(prefers-reduced-motion:reduce){
+  .home .hero-photo figcaption,.home .hero-photo::after{animation:none}
+  .service-card,.button,.nav-links a,.menu-toggle{transition:none}
+}
+@media print{.home .hero-photo::after{display:none}}
